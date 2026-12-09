@@ -30,7 +30,10 @@ from custom_components.owlet_cam.api.exceptions import (
     OwletRateLimitError,
 )
 from custom_components.owlet_cam.api.models import OwletCameraCredentials
-from custom_components.owlet_cam.runtime.apk import OwletArchiveError
+from custom_components.owlet_cam.runtime.apk import (
+    REQUIRED_LIBRARIES,
+    OwletArchiveError,
+)
 from custom_components.owlet_cam.runtime.downloader import (
     RELEASE_BASE_URL,
     OwletRuntimeDownloadError,
@@ -42,6 +45,7 @@ from custom_components.owlet_cam.runtime.elf import (
     EM_AARCH64,
     EM_X86_64,
     ElfInspectionError,
+    ElfReport,
     inspect_elf,
 )
 from custom_components.owlet_cam.runtime.manager import (
@@ -923,7 +927,7 @@ def _snapshot_capture_output(capture_bytes: int) -> bytes:
     ).encode()
 
 
-def _runtime_tree(root: Path) -> None:
+def _runtime_tree(root: Path, *, architecture: str = "aarch64") -> None:
     files = (
         "bin/frame_probe",
         "bin/probe_libraries",
@@ -945,7 +949,7 @@ def _runtime_tree(root: Path) -> None:
             {
                 "schema_version": 1,
                 "version": "0.4.0-test",
-                "architecture": "aarch64",
+                "architecture": architecture,
                 "files": hashes,
             }
         )
@@ -1983,8 +1987,10 @@ def test_runtime_preparation_cleans_only_previous_process_extractions(
     assert unrelated.is_dir()
 
 
+@pytest.mark.parametrize("architecture", ["aarch64", "x86_64"])
 def test_helper_runtime_archive_is_reproducible_and_proprietary_free(
     tmp_path: Path,
+    architecture: str,
 ) -> None:
     runtime = tmp_path / "runtime-source"
     for relative in (
@@ -2011,6 +2017,8 @@ def test_helper_runtime_archive_is_reproducible_and_proprietary_free(
 
     first_hash = build_runtime_archive(
         version="0.7.0-test",
+        architecture=architecture,
+        aosp_apex_sha256="1" * 64,
         frame_probe=frame_probe,
         snapshot_capture=snapshot_capture,
         stream_capture=stream_capture,
@@ -2021,6 +2029,8 @@ def test_helper_runtime_archive_is_reproducible_and_proprietary_free(
     )
     second_hash = build_runtime_archive(
         version="0.7.0-test",
+        architecture=architecture,
+        aosp_apex_sha256="1" * 64,
         frame_probe=frame_probe,
         snapshot_capture=snapshot_capture,
         stream_capture=stream_capture,
@@ -2045,7 +2055,7 @@ def test_helper_runtime_archive_is_reproducible_and_proprietary_free(
         archive.extractall(destination, filter="data")
 
     manifest = _verify_runtime(destination)
-    assert manifest.architecture == "aarch64"
+    assert manifest.architecture == architecture
 
     installed = install_runtime_archive(
         first,
@@ -2084,7 +2094,7 @@ def test_runtime_installer_rejects_bad_checksum_and_traversal(tmp_path: Path) ->
 def _release_runtime_archive(
     tmp_path: Path, *, version: str = "0.7.0", architecture: str = "aarch64"
 ) -> tuple[Path, str]:
-    archive_path = tmp_path / "owlet-cam-helper-aarch64.tar.gz"
+    archive_path = tmp_path / f"owlet-cam-helper-{architecture}.tar.gz"
     files = {
         name: f"open-source:{name}".encode()
         for name in (
@@ -2117,19 +2127,21 @@ def _release_runtime_archive(
     return archive_path, hashlib.sha256(archive_path.read_bytes()).hexdigest()
 
 
+@pytest.mark.parametrize("architecture", ["aarch64", "x86_64"])
 async def test_downloads_checksum_pinned_release_runtime(
     hass: HomeAssistant,
     aioclient_mock: AiohttpClientMocker,
     tmp_path: Path,
+    architecture: str,
 ) -> None:
-    archive, checksum = _release_runtime_archive(tmp_path)
+    archive, checksum = _release_runtime_archive(tmp_path, architecture=architecture)
     release = f"{RELEASE_BASE_URL}/v0.7.0"
     aioclient_mock.get(
         f"{release}/checksums.txt",
-        text=f"{checksum}  owlet-cam-helper-aarch64.tar.gz\n",
+        text=f"{checksum}  {archive.name}\n",
     )
     aioclient_mock.get(
-        f"{release}/owlet-cam-helper-aarch64.tar.gz",
+        f"{release}/{archive.name}",
         content=archive.read_bytes(),
     )
 
@@ -2137,12 +2149,12 @@ async def test_downloads_checksum_pinned_release_runtime(
         hass,
         async_get_clientsession(hass),
         version="0.7.0",
-        architecture="aarch64",
+        architecture=architecture,
         runtime_parent=tmp_path / "installed",
     )
 
     assert installed.version == "0.7.0"
-    assert installed.architecture == "aarch64"
+    assert installed.architecture == architecture
     assert installed.root.name == "current"
     assert not list((tmp_path / "installed").glob("*.partial"))
 
@@ -2250,10 +2262,11 @@ def test_manager_prepares_and_reuses_safe_user_extraction(
             return_value=elf_report,
         ) as inspect,
     ):
-        prepared, first_key = manager._prepare_sync()
-        reused, second_key = manager._prepare_sync()
+        target = manager._runtime_target()
+        prepared, first_key = manager._prepare_sync(target)
+        reused, second_key = manager._prepare_sync(target)
         archive.unlink()
-        persisted, third_key = manager._prepare_sync()
+        persisted, third_key = manager._prepare_sync(target)
 
     assert prepared.source_sha256 == reused.source_sha256
     assert len(prepared.libraries) == 5
@@ -2273,6 +2286,153 @@ def test_manager_prepares_and_reuses_safe_user_extraction(
         path.stat().st_mode & 0o777 == 0o500
         for path in prepared.library_directory.iterdir()
     )
+
+
+def test_manager_prepares_x86_after_restoring_arm64_data(
+    hass: HomeAssistant, tmp_path: Path
+) -> None:
+    root = tmp_path / "userfiles"
+    uploads = root / "uploads"
+    uploads.mkdir(parents=True)
+    current = root / "runtime" / "current"
+    _runtime_tree(current)
+    archive = uploads / "universal.apk"
+    sdk_key = b"AQ" + b"x" * 40
+    with zipfile.ZipFile(archive, "w") as package:
+        for name in REQUIRED_LIBRARIES:
+            package.writestr(f"lib/arm64-v8a/{name}", _minimal_elf())
+            package.writestr(f"lib/x86_64/{name}", _minimal_elf(machine=EM_X86_64))
+        package.writestr("classes.dex", b"\0" + sdk_key + b"\0")
+    manager = OwletRuntimeManager(
+        hass,
+        root=root,
+        client=AsyncMock(spec=OwletCloudClient),
+        camera_identifier="fixture",
+    )
+
+    def inspect_architecture(
+        path: Path, *, expected_machine: int, required_symbols: frozenset[str]
+    ) -> ElfReport:
+        del required_symbols
+        return inspect_elf(path, expected_machine=expected_machine)
+
+    with patch(
+        "custom_components.owlet_cam.runtime.manager.inspect_elf",
+        side_effect=inspect_architecture,
+    ):
+        with patch("platform.machine", return_value="aarch64"):
+            arm64, _ = manager._prepare_sync(manager._runtime_target())
+        with patch("platform.machine", return_value="AMD64"):
+            assert manager.supported_architecture
+            target = manager._runtime_target()
+            with pytest.raises(OwletRuntimeError) as old_runtime:
+                manager._prepare_sync(target)
+            assert old_runtime.value.code == "invalid_runtime_manifest"
+            _runtime_tree(current, architecture="x86_64")
+            x86, _ = manager._prepare_sync(target)
+            archive.unlink()
+            persisted, restored_key = manager._prepare_sync(target)
+
+    assert arm64.library_directory.is_dir()
+    assert x86.library_directory == arm64.library_directory.parent / "x86_64"
+    assert persisted == x86
+    assert restored_key == sdk_key
+    assert {library.architecture for library in persisted.libraries} == {"x86-64"}
+
+
+async def test_qemu_fallback_survives_helper_release_upgrade(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, tmp_path: Path
+) -> None:
+    root = tmp_path / "userfiles"
+    native = root / "runtime" / "current"
+    fallback = root / "runtime" / "aarch64-emulated"
+    _runtime_tree(native, architecture="x86_64")
+    _runtime_tree(fallback)
+    emulator = fallback / "bin/qemu-aarch64"
+    emulator.write_bytes(b"fixture-qemu")
+    emulator.chmod(0o700)
+    emulator_checksum = hashlib.sha256(emulator.read_bytes()).hexdigest()
+    manifest_path = fallback / "runtime-manifest.json"
+    legacy_manifest = json.loads(manifest_path.read_text())
+    legacy_manifest["files"]["bin/qemu-aarch64"] = emulator_checksum
+    manifest_path.write_text(json.dumps(legacy_manifest))
+    native_manifest = (native / "runtime-manifest.json").read_bytes()
+
+    app = root / "extracted" / ("a" * 64)
+    libraries = app / "arm64-v8a"
+    libraries.mkdir(parents=True)
+    for name in REQUIRED_LIBRARIES:
+        (libraries / name).write_bytes(_minimal_elf())
+    sdk_key = b"AQ" + b"x" * 40
+    key_path = app / ".sdk-key"
+    key_path.write_bytes(sdk_key)
+    key_path.chmod(0o600)
+
+    archive, checksum = _release_runtime_archive(tmp_path, version="0.5.0")
+    release = f"{RELEASE_BASE_URL}/v0.5.0"
+    aioclient_mock.get(f"{release}/checksums.txt", text=f"{checksum}  {archive.name}\n")
+    aioclient_mock.get(f"{release}/{archive.name}", content=archive.read_bytes())
+    manager = OwletRuntimeManager(
+        hass,
+        root=root,
+        client=AsyncMock(spec=OwletCloudClient),
+        camera_identifier="fixture",
+    )
+    module = "custom_components.owlet_cam.runtime.manager"
+    with (
+        patch("platform.machine", return_value="x86_64"),
+        patch(f"{module}._QEMU_SHA256", emulator_checksum),
+        patch(f"{module}._REQUIRED_SYMBOLS", {}),
+        patch(f"{module}.EXPECTED_HELPER_VERSION", "0.5.0"),
+    ):
+        previous, _ = await hass.async_add_executor_job(
+            manager._prepare_sync, manager._runtime_target()
+        )
+        upgraded, restored_key = await manager._async_prepare_runtime_files()
+        reused, _ = await manager._async_prepare_runtime_files()
+
+    assert previous.manifest.root == fallback
+    assert upgraded.manifest.root == fallback / "current"
+    assert upgraded.manifest.version == "0.5.0"
+    assert upgraded == reused
+    assert upgraded.library_directory == libraries
+    assert upgraded.emulator == previous.emulator == emulator
+    assert restored_key == sdk_key
+    assert emulator.read_bytes() == b"fixture-qemu"
+    assert (native / "runtime-manifest.json").read_bytes() == native_manifest
+    assert manager._helper_invocation(upgraded, "stream_capture") == (
+        (
+            str(emulator),
+            "-E",
+            f"LD_LIBRARY_PATH={fallback}/current/runtime/lib64:{libraries}",
+            str(fallback / "current/runtime/bin/linker64"),
+            str(fallback / "current/bin/stream_capture"),
+        ),
+        {},
+    )
+
+
+async def test_qemu_fallback_rejects_an_unverified_executable(
+    hass: HomeAssistant, tmp_path: Path
+) -> None:
+    fallback = tmp_path / "runtime" / "aarch64-emulated"
+    _runtime_tree(fallback)
+    emulator = fallback / "bin/qemu-aarch64"
+    emulator.write_bytes(b"fixture-unverified-emulator")
+    emulator.chmod(0o700)
+    manager = OwletRuntimeManager(
+        hass,
+        root=tmp_path,
+        client=AsyncMock(spec=OwletCloudClient),
+        camera_identifier="fixture",
+    )
+    with (
+        patch("platform.machine", return_value="x86_64"),
+        pytest.raises(OwletRuntimeError) as caught,
+    ):
+        await manager._async_prepare_runtime_files()
+
+    assert caught.value.code == "invalid_qemu_runtime"
 
 
 async def test_manager_deletes_only_proprietary_material(
@@ -2364,4 +2524,4 @@ async def test_manager_fetches_release_when_runtime_is_missing(
         result = await manager._async_prepare_runtime_files()
 
     assert result == expected
-    install.assert_awaited_once_with()
+    install.assert_awaited_once_with(manager._runtime_target())

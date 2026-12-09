@@ -23,7 +23,7 @@ components.
 - The preparer is a dependency-free Python zipapp published as a checksummed
   release asset. Its deterministic source archive is inspected by CI and can be
   reproduced from `scripts/build_preparer_zipapp.py`.
-- A `.owletcam` package contains only the user's five required ARM64 libraries,
+- A `.owletcam` package contains only the user's five libraries for the selected ABI,
   SDK key and integrity metadata. It is mode 0600, must not be shared, and is
   independently subjected to a fixed-member allowlist, size/hash checks and the
   normal ELF/symbol gates after upload.

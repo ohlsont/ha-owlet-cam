@@ -23,6 +23,7 @@ SUPPORTED_ARCHIVE_SUFFIXES: Final = frozenset(
     {".apk", ".apkm", ".xapk", ".zip", RUNTIME_PACK_SUFFIX}
 )
 TARGET_ABI: Final = "arm64-v8a"
+ANDROID_ABI_BY_MACHINE: Final = {"aarch64": TARGET_ABI, "x86_64": "x86_64"}
 OWLET_ANDROID_PACKAGES: Final = frozenset(
     {"com.owletcare.sleep", "com.owletcare.owletcare"}
 )
@@ -140,6 +141,8 @@ def extract_owlet_application(
     executed, and nested split APKs are spooled to mode-0600 temporary files
     under the same global file-count and uncompressed-size budget.
     """
+    if target_abi not in ANDROID_ABI_BY_MACHINE.values():
+        raise OwletArchiveError("Unsupported Owlet application ABI")
     limits = limits or ArchiveLimits()
     _validate_source(archive, limits)
     _prepare_destination(destination)
@@ -161,9 +164,11 @@ def extract_owlet_application(
     missing = sorted(REQUIRED_LIBRARIES - state.libraries.keys())
     if missing:
         raise OwletArchiveError(
-            "Application archive is missing required ARM64 libraries: "
+            f"Application archive is missing required {target_abi} libraries: "
             + ", ".join(missing),
-            code=("missing_arm64_split" if not state.libraries else "missing_library"),
+            code="missing_library"
+            if state.libraries
+            else missing_split_code(target_abi),
         )
     if len(state.sdk_candidates) > 1:
         raise OwletArchiveError("Application archive contains ambiguous SDK keys")
@@ -187,6 +192,11 @@ def extract_owlet_application(
         app_version=state.app_version,
         sdk_key=sdk_key,
     )
+
+
+def missing_split_code(abi: str) -> str:
+    """Return the repair code for a missing Android architecture split."""
+    return "missing_arm64_split" if abi == TARGET_ABI else "missing_x86_64_split"
 
 
 def _validate_source(archive: Path, limits: ArchiveLimits) -> None:
@@ -315,10 +325,16 @@ def _read_runtime_pack_manifest(
     if (
         document.get("format") != RUNTIME_PACK_FORMAT
         or document.get("schema_version") != RUNTIME_PACK_SCHEMA_VERSION
-        or document.get("abi") != TARGET_ABI
+        or document.get("abi") not in ANDROID_ABI_BY_MACHINE.values()
         or document.get("package_name") not in OWLET_ANDROID_PACKAGES
     ):
         raise OwletArchiveError("Owlet runtime package is incompatible")
+    abi = state.target_abi
+    if document["abi"] != abi:
+        raise OwletArchiveError(
+            f"Owlet runtime package requires a {abi} build of the application",
+            code=missing_split_code(abi),
+        )
     version = document.get("app_version")
     source_sha256 = document.get("application_source_sha256")
     libraries = document.get("libraries")
@@ -344,7 +360,7 @@ def _read_runtime_pack_manifest(
         size = item.get("size")
         if (
             name not in REQUIRED_LIBRARIES
-            or path != f"lib/{TARGET_ABI}/{name}"
+            or path != f"lib/{abi}/{name}"
             or not isinstance(sha256, str)
             or len(sha256) != 64
             or any(character not in "0123456789abcdef" for character in sha256)
@@ -375,7 +391,7 @@ def _read_runtime_pack_manifest(
             "Owlet runtime package SDK key is invalid", code="missing_sdk_key"
         )
     for name, (_sha256, size) in expected_libraries.items():
-        if by_name[f"lib/{TARGET_ABI}/{name}"].file_size != size:
+        if by_name[f"lib/{abi}/{name}"].file_size != size:
             raise OwletArchiveError(
                 "Owlet runtime package library integrity check failed"
             )
@@ -405,7 +421,7 @@ def _is_target_library(member: PurePosixPath, basename: str, target_abi: str) ->
     if basename not in REQUIRED_LIBRARIES:
         return False
     parts = tuple(part.lower().replace("_", "-") for part in member.parts)
-    return target_abi.lower() in parts
+    return target_abi.replace("_", "-") in parts
 
 
 def _extract_library(

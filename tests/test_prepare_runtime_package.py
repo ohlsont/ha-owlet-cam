@@ -17,6 +17,7 @@ import pytest
 from custom_components.owlet_cam.runtime.apk import (
     REQUIRED_LIBRARIES,
     RUNTIME_PACK_MANIFEST,
+    OwletArchiveError,
     extract_owlet_application,
 )
 from scripts.build_preparer_zipapp import build_zipapp
@@ -33,7 +34,7 @@ from scripts.prepare_runtime_package import (
 _FIXTURE_KEY = b"AQ" + b"desktop-preparer-fixture-key-0123456789"
 
 
-def _source_application() -> bytes:
+def _source_application(abi: str = "arm64-v8a") -> bytes:
     result = io.BytesIO()
     with zipfile.ZipFile(result, "w") as archive:
         archive.writestr(
@@ -46,13 +47,13 @@ def _source_application() -> bytes:
             ),
         )
         for name in REQUIRED_LIBRARIES:
-            archive.writestr(f"lib/arm64-v8a/{name}", f"fixture:{name}".encode())
+            archive.writestr(f"lib/{abi}/{name}", f"fixture:{name}".encode())
         archive.writestr("classes.dex", b"prefix\0" + _FIXTURE_KEY + b"\0suffix")
     return result.getvalue()
 
 
-def _write_source(path: Path) -> Path:
-    path.write_bytes(_source_application())
+def _write_source(path: Path, abi: str = "arm64-v8a") -> Path:
+    path.write_bytes(_source_application(abi))
     path.chmod(0o600)
     return path
 
@@ -85,10 +86,13 @@ def test_prepares_deterministic_minimum_runtime_package(tmp_path: Path) -> None:
     assert extracted.sdk_key == _FIXTURE_KEY
 
 
+@pytest.mark.parametrize("abi_args", [[], ["--abi", "x86_64"]])
 def test_standalone_zipapp_prepares_package_without_home_assistant(
     tmp_path: Path,
+    abi_args: list[str],
 ) -> None:
-    source = _write_source(tmp_path / "dream.apk")
+    abi = abi_args[-1] if abi_args else "arm64-v8a"
+    source = _write_source(tmp_path / "dream.apk", abi)
     first_tool = tmp_path / "prepare-first.pyz"
     second_tool = tmp_path / "prepare-second.pyz"
     output = tmp_path / "runtime.owletcam"
@@ -96,7 +100,14 @@ def test_standalone_zipapp_prepares_package_without_home_assistant(
     build_zipapp(second_tool)
 
     completed = subprocess.run(  # noqa: S603
-        [sys.executable, str(first_tool), "archive", str(source), str(output)],
+        [
+            sys.executable,
+            str(first_tool),
+            "archive",
+            str(source),
+            str(output),
+            *abi_args,
+        ],
         check=True,
         capture_output=True,
         text=True,
@@ -104,9 +115,28 @@ def test_standalone_zipapp_prepares_package_without_home_assistant(
 
     assert first_tool.read_bytes() == second_tool.read_bytes()
     assert output.is_file()
-    assert "sdk_key_found" in completed.stdout
+    report = json.loads(completed.stdout)
+    assert report["sdk_key_found"] is True
+    assert report["abi"] == abi
+    extracted = extract_owlet_application(
+        output, tmp_path / "extracted", target_abi=abi
+    )
+    assert {library.path.parent.name for library in extracted.libraries.values()} == {
+        abi
+    }
     assert _FIXTURE_KEY.decode() not in completed.stdout
     assert completed.stderr == ""
+
+
+def test_arm64_runtime_package_requests_x86_64_replacement(tmp_path: Path) -> None:
+    source = _write_source(tmp_path / "dream.apk")
+    output = tmp_path / "runtime.owletcam"
+    prepare_runtime_package(source, output)
+
+    with pytest.raises(OwletArchiveError) as caught:
+        extract_owlet_application(output, tmp_path / "extracted", target_abi="x86_64")
+
+    assert caught.value.code == "missing_x86_64_split"
 
 
 def test_adb_collects_all_installed_splits_with_fixed_names(tmp_path: Path) -> None:

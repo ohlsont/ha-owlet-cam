@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from custom_components.owlet_cam.runtime.apk import (  # noqa: E402
+    ANDROID_ABI_BY_MACHINE,
     OWLET_ANDROID_PACKAGES,
     RUNTIME_PACK_FORMAT,
     RUNTIME_PACK_MANIFEST,
@@ -81,6 +82,7 @@ def prepare_runtime_package(
     source: Path,
     output: Path,
     *,
+    target_abi: str = TARGET_ABI,
     trusted_library_sets: frozenset[frozenset[tuple[str, str]]] | None = None,
 ) -> dict[str, object]:
     """Extract an application and write the minimum deterministic runtime pack."""
@@ -90,7 +92,9 @@ def prepare_runtime_package(
     with tempfile.TemporaryDirectory(prefix="owlet-cam-prepare-") as raw_temporary:
         temporary = Path(raw_temporary)
         try:
-            application = extract_owlet_application(source, temporary / "extracted")
+            application = extract_owlet_application(
+                source, temporary / "extracted", target_abi=target_abi
+            )
         except OwletArchiveError as err:
             raise PreparationError(str(err)) from err
         if application.package_name not in OWLET_ANDROID_PACKAGES:
@@ -110,7 +114,9 @@ def prepare_runtime_package(
         manifest = _runtime_manifest(application)
         _write_runtime_pack(output, application, manifest)
         try:
-            verified = extract_owlet_application(output, temporary / "verified")
+            verified = extract_owlet_application(
+                output, temporary / "verified", target_abi=target_abi
+            )
         except OwletArchiveError as err:
             output.unlink(missing_ok=True)
             raise PreparationError(
@@ -274,7 +280,7 @@ def _runtime_manifest(application: ExtractedOwletApplication) -> dict[str, objec
         "libraries": [
             {
                 "name": library.name,
-                "path": f"lib/{TARGET_ABI}/{library.name}",
+                "path": f"lib/{application.abi}/{library.name}",
                 "sha256": library.sha256,
                 "size": library.size,
             }
@@ -316,7 +322,7 @@ def _write_runtime_pack(
                 for library in application.libraries.values():
                     _write_zip_file(
                         archive,
-                        f"lib/{TARGET_ABI}/{library.name}",
+                        f"lib/{application.abi}/{library.name}",
                         library.path,
                         0o500,
                         zipfile.ZIP_DEFLATED,
@@ -467,6 +473,14 @@ def _parser() -> argparse.ArgumentParser:
     )
     apkpure.add_argument("output", type=Path)
     apkpure.add_argument("--apkeep", default=shutil.which("apkeep") or "apkeep")
+    parser.set_defaults(abi=TARGET_ABI)
+    for source_parser in (archive, adb):
+        source_parser.add_argument(
+            "--abi",
+            choices=sorted(ANDROID_ABI_BY_MACHINE.values()),
+            default=TARGET_ABI,
+            help="Android ABI of the Home Assistant host (default: arm64-v8a)",
+        )
     return parser
 
 
@@ -517,6 +531,7 @@ def main() -> int:
                 report = prepare_runtime_package(
                     application,
                     args.output,
+                    target_abi=args.abi,
                     trusted_library_sets=(
                         APKPURE_TRUSTED_DREAM_LIBRARY_SETS
                         if args.source == "apkpure"
@@ -525,7 +540,7 @@ def main() -> int:
                 )
                 print(json.dumps(report, indent=2))
                 return 0
-        report = prepare_runtime_package(application, args.output)
+        report = prepare_runtime_package(application, args.output, target_abi=args.abi)
     except PreparationError as err:
         print(f"error: {err}", file=sys.stderr)
         return 2

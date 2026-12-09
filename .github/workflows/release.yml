@@ -40,21 +40,23 @@ jobs:
           uv run python scripts/build_preparer_zipapp.py \
             --output dist/owlet-cam-prepare.pyz
           uv run python dist/owlet-cam-prepare.pyz --help
-      - name: Build reproducible proprietary-free AArch64 helper
+      - name: Build reproducible proprietary-free helpers
         run: |
-          docker run --rm --network=bridge \
-            -e HELPER_VERSION="${GITHUB_REF_NAME#v}" \
-            -v "$PWD:/source:ro" \
-            -v "$PWD/dist:/output" \
-            debian@sha256:1710bde34461551a19a47c787885ec9ad7058d9a5bead2affb8d088fa2f8502b \
-            /bin/sh /source/scripts/build_arm64_helper_in_container.sh
+          for architecture in aarch64 x86_64; do
+            docker run --rm --network=bridge \
+              -e HELPER_VERSION="${GITHUB_REF_NAME#v}" -e HELPER_ARCH="$architecture" \
+              -v "$PWD:/source:ro" \
+              -v "$PWD/dist:/output" \
+              debian@sha256:1710bde34461551a19a47c787885ec9ad7058d9a5bead2affb8d088fa2f8502b \
+              /bin/sh /source/scripts/build_helper_in_container.sh
+          done
       - name: Create release metadata and notes
         run: |
           uv run python scripts/create_release_metadata.py \
             --version "${GITHUB_REF_NAME#v}" \
             --output-directory dist \
             dist/ha-owlet-cam.zip dist/owlet-cam-helper-aarch64.tar.gz \
-            dist/owlet-cam-prepare.pyz
+            dist/owlet-cam-helper-x86_64.tar.gz dist/owlet-cam-prepare.pyz
           uv run python scripts/extract_release_notes.py \
             --version "${GITHUB_REF_NAME#v}" \
             --output dist/release-notes.md
@@ -62,13 +64,14 @@ jobs:
         run: >-
           uv run python scripts/inspect_release_assets.py
           dist/ha-owlet-cam.zip dist/owlet-cam-helper-aarch64.tar.gz
-          dist/owlet-cam-prepare.pyz
+          dist/owlet-cam-helper-x86_64.tar.gz dist/owlet-cam-prepare.pyz
       - uses: softprops/action-gh-release@v2
         with:
           body_path: dist/release-notes.md
           files: |
             dist/ha-owlet-cam.zip
             dist/owlet-cam-helper-aarch64.tar.gz
+            dist/owlet-cam-helper-x86_64.tar.gz
             dist/owlet-cam-prepare.pyz
             dist/checksums.txt
             dist/sbom.spdx.json

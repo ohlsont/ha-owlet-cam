@@ -43,11 +43,15 @@ illuminance and Wi-Fi RSSI come from the observed bounded realtime-data control
 exchange. Telemetry errors disable that side channel without stopping video or
 audio, and the pipe carries no camera or account credentials.
 
-`scripts/build_arm64_helper_in_container.sh` performs the complete reproducible
-ARM64 build inside the pinned Debian image. It downloads the AOSP APEX only from
+`scripts/build_helper_in_container.sh` builds for `HELPER_ARCH=aarch64` or
+`HELPER_ARCH=x86_64` inside the pinned Debian image. It downloads the AOSP APEX only from
 the pinned Android Git commit, verifies its SHA-256 before extraction, builds all
 four clean-room helpers, and invokes `scripts/build_helper_runtime.py`. Two
 independent Milestone 6 builds produced the same byte-for-byte archive.
+
+The x86-64 build uses `com.android.runtime-x86_64.apex` from the same commit
+(Git blob `8763cb7be08e9490ea38865a282b7ec643390ce5`, SHA-256
+`11c91be1e1f1fe19af790a0c3a6f9db6e8e36d0ab74e403aabb3b81bbe31bdd9`).
 
 `scripts/build_helper_runtime.py` now creates a deterministic `tar.gz` with a
 per-file runtime manifest, the minimal open-source runtime, and complete AOSP

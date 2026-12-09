@@ -51,7 +51,7 @@ ThroughTek.
 | Temperature, humidity, sound, light and Wi-Fi sensors | Experimental; available while the embedded camera session is active | When exposed by the bridge |
 | Owlet cloud login | Required | Not required |
 | Private desktop-prepared `.owletcam` package | Required once during setup | Not required |
-| Architecture | AArch64 only | Any Home Assistant architecture supported by the bridge client |
+| Architecture | AArch64 and x86-64 | Any Home Assistant architecture supported by the bridge client |
 | Validation status | Bounded real Owlet Cam 1 validation on Yellow | Automated fake-bridge coverage; real bridge gate pending |
 
 Embedded incoming audio is experimental and enabled by default. Its
@@ -71,10 +71,11 @@ separate service. Native Owlet/ThroughTek libraries are never loaded into Home
 Assistant's Python process, and all internal media listeners bind to
 `127.0.0.1`.
 
-Embedded mode currently targets Home Assistant Yellow / AArch64. It requires a
-compact private `.owletcam` package prepared from an Owlet application that you
-legitimately obtained. The project does not distribute an APK, proprietary
-library, SDK licence key, or camera credential.
+Embedded mode requires a compact private `.owletcam` package prepared from an
+Owlet application that you legitimately obtained. Use `arm64-v8a` for AArch64
+hosts such as Home Assistant Yellow and `x86_64` for x86-64 hosts. The project
+does not distribute an APK, proprietary library, SDK licence key, or camera
+credential.
 
 ### External bridge fallback
 
@@ -135,7 +136,43 @@ Download `owlet-cam-prepare.pyz` and its checksum from the same GitHub release
 as the integration and verify the checksum. Run it with Python 3.12 or newer on
 a desktop computer; do not run application acquisition inside Home Assistant.
 
-#### Recommended: credential-free APKPure download
+#### Native x86-64 hosts
+
+Install a release that includes `owlet-cam-helper-x86_64.tar.gz`.
+Use a Dream application archive that contains the `x86_64` split, or export an
+installation from a Play-enabled x86-64 Android emulator with the `adb`
+subcommand. Add `--abi x86_64` when preparing the package:
+
+```bash
+python3 owlet-cam-prepare.pyz archive dream.apkm owlet.owletcam --abi x86_64
+```
+
+If you restored a backup from an AArch64 host, open **Reconfigure** on the
+existing Owlet Cam entry and upload the new package. Run **Run runtime probe**
+after replacing it. The helper is selected automatically for the host.
+
+#### QEMU fallback on x86-64
+
+An x86-64 host can use the ARM64 helper and the `arm64-v8a` Owlet libraries with
+QEMU user-mode emulation. The integration recognizes an existing fallback under
+`custom_components/owlet_cam/userfiles/runtime/aarch64-emulated` and uses the
+saved Dream libraries and SDK material. HACS preserves `userfiles`. When the
+integration version changes, Owlet downloads the matching ARM64 helper into
+`aarch64-emulated/current` and reuses the saved emulator.
+
+To provision the fallback, obtain `usr/bin/qemu-aarch64` from the Debian 13
+`qemu-user` amd64 package version `1:10.0.13+ds-0+deb13u1`. The executable must
+have SHA-256 `73cc2584f119f9e74c85c0a8549dbb6fd104ae3897a06a7500797f9e5b4d0943`.
+Place it at `userfiles/runtime/aarch64-emulated/bin/qemu-aarch64` with mode
+`0700`, then run **Run runtime probe** with the ARM64 application package or
+the previously validated ARM64 files. The integration checks the emulator
+before it runs. The QEMU executable comes from Debian and is stored locally.
+[Debian qemu-user package](https://packages.debian.org/trixie/qemu-user)
+
+To switch to native x86-64, move `aarch64-emulated` out of `userfiles/runtime`,
+then reconfigure Owlet Cam with the native x86-64 package.
+
+#### AArch64: credential-free APKPure download
 
 Install [apkeep](https://github.com/EFForg/apkeep) 1.0.0 or newer from its
 official release, make sure `apkeep` is available on `PATH`, then run:
@@ -206,7 +243,7 @@ credentials or tokens must not be passed as arguments. apkeep warns that using
 Google Play may carry account or Terms-of-Service risk, so use a separate
 account if appropriate. Delete `apkeep.ini` after creating the package.
 
-The generated `.owletcam` file contains exactly the required ARM64 libraries,
+The generated `.owletcam` file contains exactly the required libraries for the selected ABI,
 the SDK licence key extracted from your application, and integrity metadata. It
 contains no Owlet account password, Firebase token, or camera credential. It is
 still private proprietary material: do not publish or share it. The preparer
@@ -361,7 +398,7 @@ binary verification, and vulnerability reporting.
 ## Repairs and troubleshooting
 
 Home Assistant Repairs provide actionable guidance for missing packages,
-missing ARM64 splits or libraries, wrong architecture, absent SDK key, checksum
+missing application splits or libraries, wrong architecture, absent SDK key, checksum
 failure, incompatible native runtime, reauthentication, obsolete helper
 versions, and repeated stream recovery failure.
 
@@ -373,8 +410,8 @@ versions, and repeated stream recovery failure.
 | Authentication fails | Verify the same email, typed password, and region in Dream. Apple/Google sign-in alone may not provide a usable Owlet password. |
 | Runtime package is rejected | Regenerate it with the matching release's preparer. Do not rename an APK to `.owletcam`. |
 | APKPure native libraries are not recognized | Dream's native code changed or the download is not the trusted build. Use ADB or the Google Play apkeep path and report the non-secret Dream version. |
-| Missing ARM64 libraries | Use a Play installation containing the `arm64-v8a` split and prepare the package again. |
-| Runtime download fails | Confirm internet access and that a matching public GitHub release contains the AArch64 helper and checksums. |
+| Missing native libraries | Prepare the package from an application with the Home Assistant host's split (`arm64-v8a` or `x86_64`). |
+| Runtime download fails | Confirm the matching GitHub release contains the helper and checksum for the selected runtime. The QEMU fallback uses the AArch64 asset. |
 | Runtime never becomes ready | Open the associated Repair, enable **Run runtime probe**, and download redacted diagnostics after the bounded probe. |
 | Camera is temporarily unavailable | Wait for bounded recovery. If it persists, close the official app, leave keep-warm off, then use **Restart embedded stream**. |
 | Live view has no audio | Confirm **Incoming audio** remains enabled in integration options, reopen the stream, and inspect **Audio status** / **Audio codec**. `unavailable` means the camera returned an unsupported codec or the isolated audio path failed; video should continue. |

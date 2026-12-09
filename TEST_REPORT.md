@@ -3,6 +3,42 @@
 Evidence is recorded conservatively. “Passed” is used only with captured test
 or real-system evidence.
 
+## x86-64 embedded runtime and QEMU fallback — 2026-12-09
+
+- All 297 tests passed at 85.19% branch-aware coverage. Tests covered preparing
+  an x86-64 package, selecting its release asset, and recovering an AArch64
+  backup after replacing the helper and supplying x86-64 libraries.
+- The pinned Debian build produced reproducible AArch64 and x86-64 archives.
+  Both archives passed release inspection. All four x86-64 executables ran
+  in an offline Linux/amd64 container on an ARM64 development host. The three media
+  helpers returned the expected empty-input error. The library probe correctly
+  reported missing libraries and loaded five synthetic stand-ins.
+- The local build was installed on x86-64 Home Assistant OS 18.4 with Core
+  2026.12.1. The configuration check passed, Core restarted, and the existing
+  Owlet entry loaded. The helper also returned the expected empty-input error
+  on the native host. The entry reported that it needs the x86-64 Dream split.
+- In an offline Linux/amd64 container, Debian QEMU user-mode 10.0.13 loaded all
+  five existing ARM64 Dream 3.40.0 libraries through the ARM64 helper. The
+  emulated frame helper returned the expected empty-input error.
+- A local QEMU fallback was deployed on the same x86-64 Home Assistant host.
+  The host preflight loaded all five saved ARM64 libraries and started the frame
+  helper with parent supervision. The configuration check and Core restart
+  passed. The Owlet runtime reached `ready` and Repairs showed no pending issues.
+  Core's live probe decoded H.264 Baseline at 1920×1080 with a reported 15 fps
+  and 414.2 kbit/s. Home Assistant's live player advanced from 10.9 to 19.0
+  seconds at 1920×1080. The initial deployment used a local integration patch
+  and left the native x86-64 helper available for rollback.
+- After the fallback became part of the integration, a source update on the
+  same host kept the existing emulator and ARM64 application files. Core
+  downloaded the published v0.9.3 AArch64 helper into `aarch64-emulated/current`
+  and reached `ready`. The emulator passed its checksum check and the native
+  helper was still installed.
+  The new live stream probe decoded H.264 at 1920×1080 and 15 fps, with a reported
+  bitrate of 383.3 kbit/s. Repairs showed no pending issues. The 299-test suite
+  passed at 85.37% branch-aware coverage, including a simulated version upgrade.
+  A published HACS update containing this change has yet to be tested.
+- Validation with the five real x86-64 Dream camera libraries is pending.
+
 ## Public beta v0.9.3 release and HACS update — 2026-08-28
 
 - The complete 292-test suite passed locally at 85.14% branch-aware coverage.

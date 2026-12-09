@@ -211,8 +211,10 @@ def test_spools_nested_apk_to_private_disk_file(tmp_path: Path) -> None:
 def test_rejects_archive_without_arm64_split(tmp_path: Path) -> None:
     source = _write_archive(tmp_path / "owlet.apk", _application_zip(abi="x86_64"))
 
-    with pytest.raises(OwletArchiveError, match="missing required ARM64"):
+    with pytest.raises(OwletArchiveError) as caught:
         extract_owlet_application(source, tmp_path / "out")
+
+    assert caught.value.code == "missing_arm64_split"
 
 
 def test_rejects_corrupt_zip(tmp_path: Path) -> None:

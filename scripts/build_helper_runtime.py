@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create a deterministic, proprietary-free ARM64 helper runtime archive."""
+"""Create a deterministic, proprietary-free helper runtime archive."""
 
 from __future__ import annotations
 
@@ -15,11 +15,7 @@ from pathlib import Path
 from typing import Final
 
 ROOT: Final = Path(__file__).resolve().parents[1]
-ARCHITECTURE: Final = "aarch64"
 AOSP_COMMIT: Final = "070571b455076f77a01c7b07154a15e545d2b428"
-AOSP_APEX_SHA256: Final = (
-    "83bf0dce249728dae48149b80d28b48115c54adad95a352120d58a6ac669d1fc"
-)
 BUILD_IMAGE: Final = (
     "debian@sha256:1710bde34461551a19a47c787885ec9ad7058d9a5bead2affb8d088fa2f8502b"
 )
@@ -34,6 +30,8 @@ _RUNTIME_FILES: Final = {
 def build_runtime_archive(
     *,
     version: str,
+    architecture: str,
+    aosp_apex_sha256: str,
     frame_probe: Path,
     snapshot_capture: Path,
     stream_capture: Path,
@@ -83,11 +81,11 @@ def build_runtime_archive(
         manifest = {
             "schema_version": 1,
             "version": version,
-            "architecture": ARCHITECTURE,
+            "architecture": architecture,
             "files": hashes,
             "build": {
                 "aosp_commit": AOSP_COMMIT,
-                "aosp_apex_sha256": AOSP_APEX_SHA256,
+                "aosp_apex_sha256": aosp_apex_sha256,
                 "container_image": BUILD_IMAGE,
                 "contains_proprietary_files": False,
             },
@@ -154,6 +152,8 @@ def main() -> int:
     """Build from explicit non-secret paths."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", required=True)
+    parser.add_argument("--architecture", choices=("aarch64", "x86_64"), required=True)
+    parser.add_argument("--aosp-apex-sha256", required=True)
     parser.add_argument("--frame-probe", type=Path, required=True)
     parser.add_argument("--snapshot-capture", type=Path, required=True)
     parser.add_argument("--stream-capture", type=Path, required=True)
@@ -164,6 +164,8 @@ def main() -> int:
     args = parser.parse_args()
     checksum = build_runtime_archive(
         version=args.version,
+        architecture=args.architecture,
+        aosp_apex_sha256=args.aosp_apex_sha256,
         frame_probe=args.frame_probe,
         snapshot_capture=args.snapshot_capture,
         stream_capture=args.stream_capture,

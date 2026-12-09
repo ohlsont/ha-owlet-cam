@@ -38,14 +38,17 @@ from ..const import (
     EXPECTED_HELPER_VERSION,
 )
 from .apk import (
+    ANDROID_ABI_BY_MACHINE,
     REQUIRED_LIBRARIES,
     SUPPORTED_ARCHIVE_SUFFIXES,
+    TARGET_ABI,
     ExtractedLibrary,
     ExtractedOwletApplication,
     OwletArchiveError,
     extract_owlet_application,
+    missing_split_code,
 )
-from .elf import ElfInspectionError, inspect_elf
+from .elf import EM_AARCH64, EM_X86_64, ElfInspectionError, inspect_elf
 from .media_probe import (
     MediaProbeError,
     MediaProbeResult,
@@ -74,7 +77,11 @@ _LOGGER = logging.getLogger(__name__)
 RUNTIME_LAYOUT_VERSION: Final = 1
 RUNTIME_MANIFEST: Final = "runtime-manifest.json"
 RUNTIME_CURRENT: Final = "current"
-SUPPORTED_MACHINE: Final = "aarch64"
+_EMULATED_RUNTIME: Final = "aarch64-emulated"
+_QEMU_EXECUTABLE: Final = "bin/qemu-aarch64"
+# Debian 13 amd64 qemu-user 1:10.0.13+ds-0+deb13u1.
+_QEMU_SHA256: Final = "73cc2584f119f9e74c85c0a8549dbb6fd104ae3897a06a7500797f9e5b4d0943"
+_ELF_MACHINE_BY_ABI: Final = {TARGET_ABI: EM_AARCH64, "x86_64": EM_X86_64}
 _VALIDATION_MARKER: Final = "native-validation-consent.json"
 _VALIDATION_MARKER_CONTENT: Final = (
     b'{"prior_explicit_runtime_validation":true,"schema_version":1}\n'
@@ -153,6 +160,15 @@ class RuntimeManifest:
 
 
 @dataclass(frozen=True, slots=True)
+class _RuntimeTarget:
+    """The helper architecture and installation directory selected for this run."""
+
+    architecture: str
+    parent: Path
+    emulator: Path | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class NativeLibraryReport:
     """Safe structural report for one user-supplied shared library."""
 
@@ -174,6 +190,7 @@ class PreparedRuntime:
     package_name: str | None = None
     app_version: str | None = None
     stream_helper_available: bool = False
+    emulator: Path | None = None
 
 
 @dataclass(slots=True)
@@ -280,8 +297,8 @@ class OwletRuntimeManager:
 
     @property
     def supported_architecture(self) -> bool:
-        """Return the cached machine capability without filesystem I/O."""
-        return _normalized_machine() == SUPPORTED_MACHINE
+        """Check whether a helper is supported on this host architecture."""
+        return _normalized_machine() in ANDROID_ABI_BY_MACHINE
 
     @property
     def frame_probe_available(self) -> bool:
@@ -480,10 +497,11 @@ class OwletRuntimeManager:
         self,
     ) -> tuple[PreparedRuntime, bytearray]:
         """Prepare local files, fetching only the exact missing release runtime."""
+        target = await self._hass.async_add_executor_job(self._runtime_target)
         try:
             prepared = cast(
                 tuple[PreparedRuntime, bytearray],
-                await self._hass.async_add_executor_job(self._prepare_sync),
+                await self._hass.async_add_executor_job(self._prepare_sync, target),
             )
         except OwletRuntimeError as err:
             if err.code not in {
@@ -492,24 +510,20 @@ class OwletRuntimeManager:
                 "runtime_checksum_mismatch",
             }:
                 raise
-            await self._async_install_release_runtime()
-            return cast(
-                tuple[PreparedRuntime, bytearray],
-                await self._hass.async_add_executor_job(self._prepare_sync),
-            )
-        manifest = prepared[0].manifest
-        if (
-            manifest.version != EXPECTED_HELPER_VERSION
-            and not manifest.version.endswith("-test")
-        ):
-            await self._async_install_release_runtime()
-            return cast(
-                tuple[PreparedRuntime, bytearray],
-                await self._hass.async_add_executor_job(self._prepare_sync),
-            )
-        return prepared
+        else:
+            version = prepared[0].manifest.version
+            if version == EXPECTED_HELPER_VERSION or (
+                target.emulator is None and version.endswith("-test")
+            ):
+                return prepared
 
-    async def _async_install_release_runtime(self) -> None:
+        await self._async_install_release_runtime(target)
+        return cast(
+            tuple[PreparedRuntime, bytearray],
+            await self._hass.async_add_executor_job(self._prepare_sync, target),
+        )
+
+    async def _async_install_release_runtime(self, target: _RuntimeTarget) -> None:
         """Install a checksum-verified release without exposing URLs or details."""
         from .downloader import (
             OwletRuntimeDownloadError,
@@ -522,8 +536,8 @@ class OwletRuntimeManager:
                 self._hass,
                 async_get_clientsession(self._hass),
                 version=EXPECTED_HELPER_VERSION,
-                architecture=SUPPORTED_MACHINE,
-                runtime_parent=self._root / "runtime",
+                architecture=target.architecture,
+                runtime_parent=target.parent,
             )
         except OwletRuntimeInstallError as err:
             code = (
@@ -1193,7 +1207,12 @@ class OwletRuntimeManager:
             "detected_apk_package": (
                 self._prepared.package_name if self._prepared is not None else None
             ),
-            "detected_abi": ("arm64-v8a" if self._prepared is not None else None),
+            "detected_abi": (
+                ANDROID_ABI_BY_MACHINE.get(self._prepared.manifest.architecture)
+                if self._prepared is not None
+                else None
+            ),
+            "emulated": self._prepared.emulator is not None if self._prepared else None,
             "sdk_key_found": self._prepared is not None and self._sdk_key is not None,
             "native_libraries_compatible": self.snapshot.libraries_compatible,
             "last_safe_error_code": self.snapshot.last_error_code,
@@ -1318,19 +1337,43 @@ class OwletRuntimeManager:
             ),
         }
 
-    def _prepare_sync(self) -> tuple[PreparedRuntime, bytearray]:
-        if _normalized_machine() != SUPPORTED_MACHINE:
+    def _runtime_target(self) -> _RuntimeTarget:
+        """Select the provisioned QEMU fallback or the host's native helper."""
+        machine = _normalized_machine()
+        parent = self._root / "runtime"
+        emulated = parent / _EMULATED_RUNTIME
+        if machine == "x86_64" and (emulated.exists() or emulated.is_symlink()):
+            return _RuntimeTarget("aarch64", emulated, emulated / _QEMU_EXECUTABLE)
+        return _RuntimeTarget(machine, parent)
+
+    def _prepare_sync(
+        self, target: _RuntimeTarget
+    ) -> tuple[PreparedRuntime, bytearray]:
+        abi = ANDROID_ABI_BY_MACHINE.get(target.architecture)
+        if abi is None:
             raise OwletRuntimeError(
-                "unsupported_architecture", "Embedded mode requires AArch64"
+                "unsupported_architecture", "Embedded mode requires AArch64 or x86-64"
             )
         _prepare_directories(self._root)
-        runtime_manifest = _verify_runtime(self._root / "runtime" / RUNTIME_CURRENT)
+        runtime_root = target.parent / RUNTIME_CURRENT
+        if target.emulator is not None:
+            _verify_qemu(target.parent, target.emulator)
+            if (
+                not runtime_root.exists()
+                and not runtime_root.is_symlink()
+                and (target.parent / RUNTIME_MANIFEST).is_file()
+            ):
+                # The initial local deployment put the ARM64 helper beside QEMU.
+                runtime_root = target.parent
+        runtime_manifest = _verify_runtime(
+            runtime_root, expected_architecture=target.architecture
+        )
         try:
             archive = _select_archive(self._root / "uploads")
         except OwletRuntimeError as err:
             if err.code != "missing_apk":
                 raise
-            extracted = _load_persisted_application(self._root / "extracted")
+            extracted = _load_persisted_application(self._root / "extracted", abi)
             reports = _inspect_libraries(extracted)
             if extracted.sdk_key is None:
                 raise OwletRuntimeError(
@@ -1349,6 +1392,7 @@ class OwletRuntimeManager:
                     stream_helper_available=(
                         "bin/stream_capture" in runtime_manifest.files
                     ),
+                    emulator=target.emulator,
                 ),
                 bytearray(extracted.sdk_key),
             )
@@ -1359,7 +1403,7 @@ class OwletRuntimeManager:
             )
         )
         try:
-            extracted = extract_owlet_application(archive, temporary)
+            extracted = extract_owlet_application(archive, temporary, target_abi=abi)
             reports = _inspect_libraries(extracted)
             if extracted.sdk_key is None:
                 raise OwletRuntimeError(
@@ -1369,7 +1413,13 @@ class OwletRuntimeManager:
             final_library_directory = final_root / extracted.abi
             if final_root.exists():
                 _verify_extraction_root(final_root, self._root / "extracted")
-                _verify_persisted_libraries(final_library_directory, extracted)
+                if (
+                    final_library_directory.exists()
+                    or final_library_directory.is_symlink()
+                ):
+                    _verify_persisted_libraries(final_library_directory, extracted)
+                else:
+                    os.replace(temporary / abi, final_library_directory)
             else:
                 os.replace(temporary, final_root)
             _persist_sdk_key(final_root / ".sdk-key", extracted.sdk_key)
@@ -1387,6 +1437,7 @@ class OwletRuntimeManager:
                     stream_helper_available=(
                         "bin/stream_capture" in runtime_manifest.files
                     ),
+                    emulator=target.emulator,
                 ),
                 bytearray(extracted.sdk_key),
             )
@@ -1400,10 +1451,19 @@ class OwletRuntimeManager:
         root = prepared.manifest.root
         linker = root / "runtime/bin/linker64"
         library_path = f"{root / 'runtime/lib64'}:{prepared.library_directory}"
-        return (
-            (str(linker), str(root / "bin" / helper_name)),
-            {"LD_LIBRARY_PATH": library_path},
-        )
+        helper = root / "bin" / helper_name
+        if prepared.emulator is not None:
+            return (
+                (
+                    str(prepared.emulator),
+                    "-E",
+                    f"LD_LIBRARY_PATH={library_path}",
+                    str(linker),
+                    str(helper),
+                ),
+                {},
+            )
+        return (str(linker), str(helper)), {"LD_LIBRARY_PATH": library_path}
 
     def _replace_sdk_key(self, value: bytearray | None) -> None:
         if self._sdk_key is not None:
@@ -1432,7 +1492,7 @@ class OwletRuntimeManager:
 
 def _normalized_machine() -> str:
     machine = platform.machine().strip().lower()
-    return "aarch64" if machine in {"aarch64", "arm64"} else machine
+    return {"arm64": "aarch64", "amd64": "x86_64"}.get(machine, machine)
 
 
 def _cloud_error_code(error: OwletCamError) -> str:
@@ -1541,7 +1601,7 @@ def _atomic_private_write(path: Path, content: bytes) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _load_persisted_application(root: Path) -> ExtractedOwletApplication:
+def _load_persisted_application(root: Path, abi: str) -> ExtractedOwletApplication:
     """Load only private, structurally verified files previously extracted by us."""
     candidates = [
         path
@@ -1550,13 +1610,18 @@ def _load_persisted_application(root: Path) -> ExtractedOwletApplication:
     ]
     if not candidates:
         raise OwletRuntimeError("missing_apk", "Upload an Owlet application package")
-    selected = max(candidates, key=lambda path: path.stat().st_mtime_ns)
-    library_directory = selected / "arm64-v8a"
-    sdk_path = selected / ".sdk-key"
-    if library_directory.is_symlink() or not library_directory.is_dir():
+    compatible = [
+        path
+        for path in candidates
+        if (path / abi).is_dir() and not (path / abi).is_symlink()
+    ]
+    if not compatible:
         raise OwletRuntimeError(
-            "missing_arm64_split", "Stored ARM64 application libraries are missing"
+            missing_split_code(abi), f"Stored {abi} application libraries are missing"
         )
+    selected = max(compatible, key=lambda path: path.stat().st_mtime_ns)
+    library_directory = selected / abi
+    sdk_path = selected / ".sdk-key"
     _verify_private_secret_file(sdk_path, selected)
     sdk_key = sdk_path.read_bytes()
     if not 32 <= len(sdk_key) <= 512 or not sdk_key.isascii():
@@ -1584,7 +1649,7 @@ def _load_persisted_application(root: Path) -> ExtractedOwletApplication:
     )
     return ExtractedOwletApplication(
         source_sha256=selected.name,
-        abi="arm64-v8a",
+        abi=abi,
         libraries=libraries,
         package_name=package_name,
         app_version=app_version,
@@ -1751,7 +1816,9 @@ def _select_archive(uploads: Path) -> Path:
     return max(candidates, key=lambda path: path.stat().st_mtime_ns)
 
 
-def _verify_runtime(root: Path) -> RuntimeManifest:
+def _verify_runtime(
+    root: Path, *, expected_architecture: str | None = None
+) -> RuntimeManifest:
     if root.is_symlink() or not root.is_dir():
         raise OwletRuntimeError("missing_runtime", "Helper runtime is not installed")
     manifest_path = root / RUNTIME_MANIFEST
@@ -1775,7 +1842,9 @@ def _verify_runtime(root: Path) -> RuntimeManifest:
     if (
         not isinstance(version, str)
         or not version
-        or architecture != SUPPORTED_MACHINE
+        or not isinstance(architecture, str)
+        or architecture not in ANDROID_ABI_BY_MACHINE
+        or (expected_architecture is not None and architecture != expected_architecture)
         or not isinstance(files, dict)
         or not _REQUIRED_RUNTIME_FILES.issubset(files)
     ):
@@ -1824,6 +1893,20 @@ def _verify_regular_file(path: Path, root: Path) -> None:
         )
 
 
+def _verify_qemu(root: Path, executable: Path) -> None:
+    """Verify the locally provisioned x86-64 QEMU executable before use."""
+    try:
+        if root.is_symlink() or executable.parent.is_symlink():
+            raise OSError("QEMU fallback directory is unsafe")
+        _verify_regular_file(executable, root)
+        if not os.access(executable, os.X_OK) or _sha256(executable) != _QEMU_SHA256:
+            raise OSError("QEMU executable did not verify")
+    except (OSError, OwletRuntimeError) as err:
+        raise OwletRuntimeError(
+            "invalid_qemu_runtime", "The local QEMU fallback failed verification"
+        ) from err
+
+
 def _inspect_libraries(
     extracted: ExtractedOwletApplication,
 ) -> tuple[NativeLibraryReport, ...]:
@@ -1831,7 +1914,9 @@ def _inspect_libraries(
     for name in sorted(REQUIRED_LIBRARIES):
         library = extracted.libraries[name]
         report = inspect_elf(
-            library.path, required_symbols=_REQUIRED_SYMBOLS.get(name, frozenset())
+            library.path,
+            expected_machine=_ELF_MACHINE_BY_ABI[extracted.abi],
+            required_symbols=_REQUIRED_SYMBOLS.get(name, frozenset()),
         )
         if (
             not report.required_symbols_present

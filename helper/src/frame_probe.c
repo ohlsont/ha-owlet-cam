@@ -1235,6 +1235,10 @@ cleanup:
     return result;
 }
 
+/* The x86-64 ELF entry point is reached without a pushed return address. */
+#ifdef __x86_64__
+__attribute__((force_align_arg_pointer))
+#endif
 void _start(void) {
     _exit(run_probe());
 }

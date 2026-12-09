@@ -5,7 +5,7 @@ on:
   pull_request:
     paths:
       - "helper/**"
-      - "scripts/build_arm64_helper_in_container.sh"
+      - "scripts/build_helper_in_container.sh"
       - "scripts/build_helper_runtime.py"
       - ".github/workflows/helper.yml"
 
@@ -13,25 +13,29 @@ permissions:
   contents: read
 
 jobs:
-  aarch64:
+  helper:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        architecture: [aarch64, x86_64]
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Build reproducible proprietary-free AArch64 helper
+      - name: Build reproducible proprietary-free helper
+        env:
+          HELPER_ARCH: ${{ matrix.architecture }}
         run: |
           mkdir -p dist
           version=$(python3 -c "import json; print(json.load(open('custom_components/owlet_cam/manifest.json'))['version'])")
           docker run --rm --network=bridge \
-            -e HELPER_VERSION="$version" \
+            -e HELPER_VERSION="$version" -e HELPER_ARCH \
             -v "$PWD:/source:ro" \
             -v "$PWD/dist:/output" \
             debian@sha256:1710bde34461551a19a47c787885ec9ad7058d9a5bead2affb8d088fa2f8502b \
-            /bin/sh /source/scripts/build_arm64_helper_in_container.sh
-      - name: Inspect helper asset
-        run: python3 scripts/inspect_release_assets.py dist/owlet-cam-helper-aarch64.tar.gz
+            /bin/sh /source/scripts/build_helper_in_container.sh
+          python3 scripts/inspect_release_assets.py "dist/owlet-cam-helper-$HELPER_ARCH.tar.gz"
       - uses: actions/upload-artifact@v7.0.1
         with:
-          name: owlet-cam-helper-aarch64
+          name: owlet-cam-helper-${{ matrix.architecture }}
           path: |
-            dist/owlet-cam-helper-aarch64.tar.gz
-            dist/owlet-cam-helper-aarch64.tar.gz.sha256
+            dist/owlet-cam-helper-${{ matrix.architecture }}.tar.gz
+            dist/owlet-cam-helper-${{ matrix.architecture }}.tar.gz.sha256

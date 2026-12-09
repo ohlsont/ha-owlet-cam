@@ -4,6 +4,17 @@ All notable changes are documented here. Versions follow semantic versioning.
 
 ## Unreleased
 
+## [0.9.4] - 2026-12-09
+
+### Added
+
+- Build and select an x86-64 helper for embedded mode. The desktop preparer
+  accepts `--abi x86_64` for application archives and ADB exports that include
+  the matching Dream split. Native x86-64 real-camera validation is pending.
+- Preserve a provisioned QEMU fallback on x86-64 across HACS updates. The
+  integration keeps the local emulator and ARM64 Dream files in `userfiles`
+  and downloads the version-matched ARM64 helper for the fallback.
+
 ## [0.9.3] - 2026-08-28
 
 ### Added
