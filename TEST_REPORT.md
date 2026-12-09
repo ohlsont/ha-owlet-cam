@@ -36,7 +36,12 @@ or real-system evidence.
   The new live stream probe decoded H.264 at 1920×1080 and 15 fps, with a reported
   bitrate of 383.3 kbit/s. Repairs showed no pending issues. The 299-test suite
   passed at 85.37% branch-aware coverage, including a simulated version upgrade.
-  A published HACS update containing this change has yet to be tested.
+- After publication, HACS on the same x86-64 host updated Owlet Cam from v0.9.3
+  to v0.9.4. The configuration check and Core restart passed. The integration
+  installed ARM64 helper 0.9.4 and reused the saved, checksum-verified QEMU
+  binary and compatible ARM64 application libraries. Core's live probe decoded
+  H.264 at 1920×1080 and reported 348.5 kbit/s. The Home Assistant live player
+  advanced from 6.7 to 10.2 seconds at 1920×1080. Repairs showed no pending issues.
 - Validation with the five real x86-64 Dream camera libraries is pending.
 
 ## Public beta v0.9.3 release and HACS update — 2026-08-28
